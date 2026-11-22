@@ -1,6 +1,7 @@
-"""Eight-device SPI/QSPI fixture with power, control, CS and shared buses routed.
+"""Generate FLASH1, FLASH3 and FLASH8 four-layer SPI/QSPI fixtures.
 
-U1 is SN74LVC595APWR. Flash labels 0..7 correspond directly to QA..QH.
+FLASH1 uses CS directly; FLASH3 uses CS/A/B for slots 0/1/2.
+On FLASH8, U1 is SN74LVC595APWR and labels 0..7 correspond to QA..QH.
 With SRCLK and RCLK tied together, send eight bits MSB first followed by
 one extra rising edge, always while the host CS/OE signal is high.
 """
@@ -38,7 +39,7 @@ LABEL_HEIGHT = 3.0
 LABEL_ASSETS = Path(__file__).resolve().parent / "assets" / "flash8-labels"
 
 
-@lru_cache(maxsize=9)
+@lru_cache(maxsize=14)
 def label_bitmap(label):
     """Convert the checked-in Plex Sans bitmap to fine-pitch silk geometry."""
     with Image.open(LABEL_ASSETS / f"{label}.png") as source:
@@ -59,8 +60,8 @@ def label_bitmap(label):
                         -width * pixel / 2, -LABEL_HEIGHT / 2)
 
 
-def board_branding(brd):
-    """Reuse SPIQ's Excamera wordmark and read FLASH8 from south to north."""
+def board_branding(brd, count=8):
+    """Reuse SPIQ's Excamera wordmark and a vertical variant title."""
     logo = svg_loader.load(
         Path(__file__).resolve().parent / "assets" / "excamera-logo.svg",
         fill="#000000", tolerance=0.002, ppi=25.4)
@@ -70,7 +71,7 @@ def board_branding(brd):
     logo = sa.affine_transform(logo, (
         scale, 0, 0, -scale, 0.9 - scale * x0, 0.8 + scale * y1))
     brd.layers["GTO"].add(logo)
-    title = sa.rotate(label_bitmap("FLASH8"), 90, origin=(0, 0))
+    title = sa.rotate(label_bitmap(f"FLASH{count}"), 90, origin=(0, 0))
     brd.layers["GTO"].add(sa.translate(title, 15.5, BOARD_SIZE[1] / 2))
 
 # J2 and J3 on spiq_a share these vertical datum dimensions. Keeping the
@@ -217,7 +218,7 @@ def connect_planes(brd):
             trace = pad.copy().setname(name)
             if parts[pad.part].family == "U":
                 trace.dir = 270 if pad.xy[0] < parts[pad.part].center.xy[0] else 90
-                trace.forward(1.5 if pad.part == "U1" else 1.6)
+                trace.forward(1.5 if isinstance(parts[pad.part], ShiftRegister) else 1.6)
             else:
                 trace.outside().forward(0.5)
             trace.wire(width=brd.trace)
@@ -227,7 +228,7 @@ def connect_planes(brd):
             brd.drill(trace.xy, brd.via_hole)
 
 
-def flash_bus_trunks(brd, flashes):
+def flash_bus_trunks(brd, flashes, trunks=True):
     """Straight bottom trunks through alternate-row hex centers.
 
     Top branches reach the nearest center on their trunk, with a via at
@@ -235,10 +236,10 @@ def flash_bus_trunks(brd, flashes):
     """
     brd.bus_trunks = []
     brd.bus_taps = []
-    y0, y1 = 4.5, 42.0
+    y0, y1 = 4.5, (42.0 if len(flashes) == 8 else 31.5)
     # Freeze existing bottom copper before adding the new signal vias.
     obstacles = [geometry for _, geometry in brd.layers["GBL"].polys]
-    for column in range(2):
+    for column in range((len(flashes) + 3) // 4):
         devices = flashes[column * 4:column * 4 + 4]
         for side, names in ((-1, ("MISO", "IO2")),
                             (1, ("SCK", "MOSI", "IO3"))):
@@ -251,8 +252,9 @@ def flash_bus_trunks(brd, flashes):
                 assert 0.4 < trunk_x < BOARD_SIZE[0] - 0.4
                 assert all(line.distance(g) >= brd.trace / 2 + brd.space
                            for g in obstacles), (column, name)
-                brd.layers["GBL"].add(line.buffer(brd.trace / 2), name)
-                brd.bus_trunks.append((column, name, line))
+                if trunks:
+                    brd.layers["GBL"].add(line.buffer(brd.trace / 2), name)
+                    brd.bus_trunks.append((column, name, line))
                 for flash in devices:
                     pad = flash.s(name)
                     row = 2 * round(pad.xy[1] / (2 * hex.size))
@@ -308,8 +310,8 @@ def connect_host_controls(brd, shift, header):
               brd.control_vias[name].copy().setlayer("GBL"))
 
 
-def connect_shared_buses(brd, header):
-    """Join the fixed column trunks across the clear south edge."""
+def connect_shared_buses(brd, header, pulls=None):
+    """Feed one column near J2, or join two columns along the south edge."""
     parts = {part.id: part for group in brd.parts.values() for part in group}
     brd.shared_bus_vias = {}
     # Separate top-layer crosslinks by two hex rows. Extend the existing
@@ -323,21 +325,29 @@ def connect_shared_buses(brd, header):
             x = trunk.bounds[0]
             # Lift the southeast tap clear of the rounded board corner.
             tap_y = 1.5 if name == "IO3" and column == 1 else y
+            if pulls is not None:
+                # A single column needs no south-edge crosslink: enter
+                # each trunk near the corresponding header pin instead.
+                tap_y = 2 * hex.size * round(header.s(name).xy[1] / (2 * hex.size))
             via = brd.DC(hex.Hex.from_xy(x, tap_y).to_plane()).setname(name)
             via.boundary = sg.Point(via.xy).buffer(brd.via / 2)
             for layer in ("GTL", "GL2", "GL3", "GBL"):
                 brd.layers[layer].add(via.boundary, name)
             brd.drill(via.xy, brd.via_hole)
-            extension = sg.LineString(((x, trunk.bounds[1]), via.xy))
-            brd.layers["GBL"].add(extension.buffer(brd.trace / 2), name)
+            if pulls is None:
+                extension = sg.LineString(((x, trunk.bounds[1]), via.xy))
+                brd.layers["GBL"].add(extension.buffer(brd.trace / 2), name)
             taps.append(via)
         brd.shared_bus_vias[name] = taps
 
-    for name in ("SCK", "MOSI", "MISO", "IO2", "IO3"):
+    order = ("SCK", "MOSI", "MISO", "IO2", "IO3") if pulls is None else (
+        "MISO", "IO2", "IO3", "MOSI", "SCK")
+    for name in order:
         pad = header.s(name)
         terminals = [pad, *brd.shared_bus_vias[name]]
         if name in ("IO2", "IO3"):
-            terminals.append(parts["R4" if name == "IO2" else "R5"].pads[1])
+            resistor = pulls[name] if pulls is not None else parts["R4" if name == "IO2" else "R5"]
+            terminals.append(resistor.pads[1])
         keepouts = brd.keepouts
         try:
             brd.keepouts = [g for g in keepouts if not g.covers(sg.Point(pad.xy))]
@@ -345,6 +355,19 @@ def connect_shared_buses(brd, header):
                 [brd.pad_endpoint(p) for p in terminals], width=TRACE_WIDTH)
         finally:
             brd.keepouts = keepouts
+
+
+def route_from_header(brd, header_pad, *terminals):
+    """Hex-route from a plated header using large pad-area endpoints."""
+    keepouts = brd.keepouts
+    try:
+        brd.keepouts = [g for g in keepouts
+                        if not g.covers(sg.Point(header_pad.xy))]
+        return brd.hex_route_net(
+            [brd.pad_endpoint(p) for p in (header_pad, *terminals)],
+            width=TRACE_WIDTH)
+    finally:
+        brd.keepouts = keepouts
 
 
 def header_center_y(pin_count, edge):
@@ -392,7 +415,9 @@ def label_power_pairs(brd, header):
         brd.layers["GTO"].add(line.buffer(bar_width / 2))
 
 
-def make_board():
+def make_board(count=8):
+    if count not in (1, 3, 8):
+        raise ValueError("Flash count must be 1, 3 or 8")
     hex.set_grid_size(HEX_GRID_SIZE)
     brd = HexBoard(
         BOARD_SIZE,
@@ -431,15 +456,23 @@ def make_board():
         header.footprint = f"PinSocket_1x{len(header.pads):02d}_P2.54mm"
         for pad in header.pads:
             pad.through_hole = True
-            bind(brd, "OE" if pad.name == "CS" else pad.name, pad)
+            name = "OE" if pad.name == "CS" else pad.name
+            if count != 8:
+                name = {"CS": "CS0", "A": "CS1", "B": "CS2"}.get(pad.name, pad.name)
+                if pad.name == "5V":
+                    name = f"NC_5V_{header.pads.index(pad)}"
+                    pad.setname(name)
+            bind(brd, name, pad)
 
-    shift = ShiftRegister(brd.DC((8.8, 26)).right(180))
-    for name, pin in (("A", "SER"), ("B", "SRCLK"), ("B", "RCLK"),
-                      ("OE", "OE"), ("VCC", "SRCLR"), ("VCC", "VCC"),
-                      ("GND", "GND"), ("NC_QH_PRIME", "QH_PRIME")):
-        bind(brd, name, shift.s(pin))
-    for i, bit in enumerate(FLASH_OUTPUT_BITS):
-        bind(brd, f"CS{i}", shift.s("Q" + "ABCDEFGH"[bit]))
+    shift = None
+    if count == 8:
+        shift = ShiftRegister(brd.DC((8.8, 26)).right(180))
+        for name, pin in (("A", "SER"), ("B", "SRCLK"), ("B", "RCLK"),
+                          ("OE", "OE"), ("VCC", "SRCLR"), ("VCC", "VCC"),
+                          ("GND", "GND"), ("NC_QH_PRIME", "QH_PRIME")):
+            bind(brd, name, shift.s(pin))
+        for i, bit in enumerate(FLASH_OUTPUT_BITS):
+            bind(brd, f"CS{i}", shift.s("Q" + "ABCDEFGH"[bit]))
 
     def decouple(xy, value="100nF", direction=0, reference=None):
         cap = Capacitor(brd.DC(xy).right(direction), value)
@@ -452,29 +485,34 @@ def make_board():
         bind(brd, "GND", cap.pads[1])
         return cap
 
-    # C1 follows U1's rotation, with its supply pad just south of VCC.
-    vcc_pin = shift.s("VCC")
-    c1_xy = (vcc_pin.xy[0] - 0.65, vcc_pin.xy[1] - 1.1)
-    decouple(c1_xy, direction=180)
+    if shift is not None:
+        # C1 follows U1's rotation, with its supply pad just south of VCC.
+        vcc_pin = shift.s("VCC")
+        c1_xy = (vcc_pin.xy[0] - 0.65, vcc_pin.xy[1] - 1.1)
+        decouple(c1_xy, direction=180)
     # Defined, disabled startup state even when the host is disconnected.
-    for name, rail in (("OE", "VCC"), ("A", "VCC"), ("B", "GND"),
-                       ("IO2", "VCC"), ("IO3", "VCC")):
+    pull_values = (("OE", "VCC"), ("A", "VCC"), ("B", "GND"),
+                   ("IO2", "VCC"), ("IO3", "VCC")) if count == 8 else (
+                   ("IO2", "VCC"), ("IO3", "VCC"))
+    pulls = {}
+    for name, rail in pull_values:
         # R1-R5 sit beside their J2 pins, with signal pads facing west.
         pin = "CS" if name == "OE" else name
         xy, direction = (5.0, spi_header.s(pin).xy[1]), 180
         resistor = Resistor(brd.DC(xy).right(direction), "10k")
+        pulls[name] = resistor
         bind(brd, rail, resistor.pads[0])
         bind(brd, name, resistor.pads[1])
         label_xy = (xy[0], xy[1] - 0.8)
         brd.DC(label_xy).ctext(resistor.id, scale=0.6)
 
-    for i in range(8):
-        x, y = (26 + 15 * (i // 4), 7 + 11 * (i % 4))
+    for i in range(count):
+        x, y = (26 + 15 * (i // 4), 18 if count == 1 else 7 + 11 * (i % 4))
         flash = Flash(brd.DC((x, y)))
         flashes.append(flash)
         for pad in flash.pads:
             bind(brd, f"CS{i}" if pad.name == "CS" else pad.name, pad)
-        decouple((x + 3, y + 4.3), reference=f"C{i + 3}")
+        decouple((x + 3, y + 4.3), reference=f"C{i + 3}" if count == 8 else None)
         pullup = Resistor(brd.DC((x - 3, y + 4.3)), "470")
         bind(brd, "VCC", pullup.pads[0])
         bind(brd, f"CS{i}", pullup.pads[1])
@@ -490,10 +528,17 @@ def make_board():
             (flash.s("CS"), pullup.pads[1], led.pads[1]),
             (led_r.pads[1], led.pads[0]),
         ))
-        label = FLASH_OUTPUT_BITS[i]
-        # Keep the lowered digits clear of the pull-up resistor pads.
-        brd.layers["GTO"].add(sa.translate(
-            label_bitmap(label), x - 5.45, led_y - 1.5))
+        if count != 1:
+            label = FLASH_OUTPUT_BITS[i] if count == 8 else ("CS", "A", "B")[i]
+            artwork = label_bitmap(label)
+            if count == 3:
+                # Fit the two-letter CS label in the same space beside
+                # its LED, preserving the font's original proportions.
+                cs_bounds = label_bitmap("CS").bounds
+                scale = min(1.0, 2.7 / (cs_bounds[2] - cs_bounds[0]))
+                artwork = sa.scale(artwork, scale, scale, origin=(0, 0))
+            brd.layers["GTO"].add(sa.translate(
+                artwork, x - (5.75 if count == 3 else 5.45), led_y - 1.5))
         brd.DC((x - 2, led_y - 0.95)).ctext(led.id, scale=0.6)
         brd.DC((x + 2, led_y - 0.9)).ctext(led_r.id, scale=0.6)
         brd.DC((x - 3, y + 3.4)).ctext(pullup.id, scale=0.6)
@@ -507,12 +552,32 @@ def make_board():
                        x1 - radius, y1 - radius).buffer(radius, resolution=64)
         brd.layers["GTO"].add(frame.boundary.buffer(0.075))
 
-    board_branding(brd)
+    board_branding(brd, count)
     # Preserve the established local, column and CS routing first; add
     # host controls and shared-bus joins afterward using pad-area endpoints.
     tag_copper(brd)
     connect_planes(brd)
-    flash_bus_trunks(brd, flashes)
+    flash_bus_trunks(brd, flashes, trunks=count != 1)
+    direct_cs_vias = []
+    if count == 3:
+        # Separate bottom-layer selects west of the shared-signal trunks.
+        for i, flash in enumerate(flashes):
+            xy = hex.Hex.from_xy(18.0, flash.s("CS").xy[1]).to_plane()
+            via = brd.DC(xy).setname(f"CS{i}")
+            via.boundary = sg.Point(xy).buffer(brd.via / 2)
+            for layer in ("GTL", "GL2", "GL3", "GBL"):
+                brd.layers[layer].add(via.boundary, f"CS{i}")
+            brd.drill(xy, brd.via_hole)
+            direct_cs_vias.append(via)
+            local_connections[2 * i] += (via,)
+        # Give B a straight north-south bar beside the shared trunks.
+        # Even-row centers at column 43 keep this on the same hex grid.
+        b_x = 43 * hex.height
+        b_bottom = brd.DC((b_x, 4.5)).setname("CS2").setlayer("GBL")
+        b_bottom.boundary = sg.Point(b_bottom.xy).buffer(brd.trace / 2)
+        b_top = (b_x, direct_cs_vias[2].xy[1])
+        b_bar = sg.LineString((b_bottom.xy, b_top, direct_cs_vias[2].xy))
+        brd.layers["GBL"].add(b_bar.buffer(brd.trace / 2), "CS2")
     brd.hex_clearance = TRACE_SPACE
     brd.hex_edge_clearance = 0.4
     brd.hex_setup()
@@ -522,15 +587,36 @@ def make_board():
     for pad, via in brd.bus_taps:
         brd.hex_route_net(
             [brd.pad_endpoint(pad), brd.pad_endpoint(via)], width=TRACE_WIDTH)
-    # Route in output-bit order with pad-area endpoints. The printed rows
-    # read 0/1, 2/3, 4/5, 6/7 from south to north, west to east.
-    brd.cs_routes = {}
-    for slot in sorted(range(8), key=FLASH_OUTPUT_BITS.__getitem__):
-        output = shift.s("Q" + "ABCDEFGH"[FLASH_OUTPUT_BITS[slot]])
-        brd.cs_routes[slot] = brd.hex_route(
-            brd.pad_endpoint(output), brd.pad_endpoint(flashes[slot].s("CS")))
-    connect_host_controls(brd, shift, spi_header)
-    connect_shared_buses(brd, spi_header)
+    if count == 3:
+        connect_shared_buses(brd, spi_header, pulls)
+    if count == 8:
+        # Route in output-bit order with pad-area endpoints. The printed rows
+        # read 0/1, 2/3, 4/5, 6/7 from south to north, west to east.
+        brd.cs_routes = {}
+        for slot in sorted(range(8), key=FLASH_OUTPUT_BITS.__getitem__):
+            output = shift.s("Q" + "ABCDEFGH"[FLASH_OUTPUT_BITS[slot]])
+            brd.cs_routes[slot] = brd.hex_route(
+                brd.pad_endpoint(output), brd.pad_endpoint(flashes[slot].s("CS")))
+        connect_host_controls(brd, shift, spi_header)
+        connect_shared_buses(brd, spi_header)
+    else:
+        # Direct active-low selects: slot 0=CS, slot 1=A, slot 2=B.
+        for i, flash in enumerate(flashes):
+            header_pad = spi_header.s(("CS", "A", "B")[i])
+            if count == 3:
+                target = b_bottom if i == 2 else direct_cs_vias[i].copy().setlayer("GBL")
+                route_from_header(brd, header_pad.copy().setlayer("GBL"),
+                                  target)
+            else:
+                route_from_header(brd, header_pad, flash.s("CS"))
+        if count == 1:
+            # One point-to-point bottom route per signal; no bus trunks.
+            for pad, via in brd.bus_taps:
+                name = pad.name
+                route_from_header(brd, spi_header.s(name).copy().setlayer("GBL"),
+                                  via.copy().setlayer("GBL"))
+                if name in pulls:
+                    route_from_header(brd, spi_header.s(name), pulls[name].pads[1])
     brd.wire_routes()
     brd.fill()
     # Break body outlines at exposed pads, leaving a printable silk clearance.
@@ -542,16 +628,27 @@ def make_board():
     return brd
 
 
-def flash8():
-    brd = make_board()
-    generated_records = brd.save("flash8")
-    generated_records["netlist"] = brd.save_netlist("flash8", [
+def generate(count):
+    name = f"flash{count}"
+    brd = make_board(count)
+    generated_records = brd.save(name)
+    generated_records["netlist"] = brd.save_netlist(name, [
         pads for pads in brd.fixture_nets.values() if len(pads) > 1])
-    htmlout.write(brd, "flash8.html", generated_records)
-    brd.postscript("flash8.ps")
-    print("Saved")
+    htmlout.write(brd, f"{name}.html", generated_records)
+    brd.postscript(f"{name}.ps")
+    print(f"Saved {name}")
     return brd
 
 
+def flash8():
+    return generate(8)
+
+
 if __name__ == "__main__":
-    flash8()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variant", type=int, choices=(1, 3, 8),
+                        help="Generate one variant; default generates all three")
+    args = parser.parse_args()
+    for count in ((args.variant,) if args.variant else (1, 3, 8)):
+        generate(count)

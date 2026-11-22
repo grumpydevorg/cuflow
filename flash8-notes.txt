@@ -153,7 +153,9 @@ part-specific recovery before the ID command works. QSPI command sequences,
 QE handling and EVE-specific compatibility checks remain device-specific.
 
 VALIDATION AND USE
-Generate: python flash8.py
+Generate all three variants: python flash8.py
+Generate FLASH8 only: python flash8.py --variant 8
+FLASH1/FLASH3 details and direct-select protocol are documented below.
 Interactive 3D preview: flash8.html (regenerated with the board).
 Components without selected supplier models appear as unpopulated footprints.
 The preview includes U1, all 21 resistors, nine capacitors and eight LEDs.
@@ -185,3 +187,57 @@ Winbond narrow and wide SOIC-8 package drawings, sections 9.1 and 9.2:
 https://www.winbond.com/upload/technical-support/f0f72951-b845-42ea-9010-faaeab26872f.pdf
 TI SN74LVC595A datasheet, pinout, shared-clock behavior and PW0016A land pattern:
 https://www.ti.com/lit/ds/symlink/sn74lvc595a.pdf
+
+
+FLASH1 / FLASH3 / FLASH8
+
+Generate all three with the project Python: python flash8.py
+Generate just one with: python flash8.py --variant 1 (or 3 or 8).
+Each produces its own Gerbers, drills, .HEX, netlist, BOM, placement files,
+PostScript and self-contained HTML preview under flash1/flash3/flash8.
+make_board() and flash8() retain their existing eight-device defaults.
+
+All variants retain the 49 x 49 mm outline, rounded corners, matching
+SPIDriver Quattro headers, 0.100 mm traces, 0.3750 mm hex grid and
+0.200/0.450 mm via drill/pad. Layer 2 is GND; layer 3 is 3.3 V.
+The selected passives and green LEDs, dual-width SOIC flash lands,
+Plex Sans numerals, rounded group frames and Excamera logo are shared.
+The new variants have no shift register or shift-control resistors/capacitor.
+
+FLASH1
+  U1 is the flash at (26, 18) mm, with no slot numeral. J2 CS selects it.
+  A and B are unused. The five SPI/QSPI signals use point-to-point bottom
+  hex routes and short top branches; no shared trunks are present.
+
+FLASH3
+  U1/U2/U3 are flashes, labels CS/A/B, bottom to top at (26, 7), (26, 18),
+  (26, 29) mm. J2 CS/A/B directly select those devices respectively.
+  The Plex Sans labels remain beside their LEDs; CS is scaled uniformly
+  to 2.7 mm wide to fit the available space. A and B use the same font
+  size as CS; all three labels are approximately 1.695 mm high.
+  Five north-south bottom trunks share SCK, MOSI, MISO, IO2 and IO3.
+  Top branches join the flash pins and feed the trunks from the header.
+  The three select routes run on the bottom west of the trunks, with
+  short top connections to the local flash CS / LED / pull-up nets.
+  B uses a straight north-south trunk bar at X = 18.6195 mm, from
+  Y = 4.5 to 30.75 mm, with a short link to the upper flash CS via.
+
+On both smaller variants:
+  R1/R2 are the IO2/IO3 10 kohm pull-ups.
+  Each flash has 100 nF decoupling, a 470 ohm CS pull-up and a green
+  C2289 LED with a 1.5 kohm series resistor. Each active select therefore
+  sinks about 7 mA through its pull-up plus the LED current.
+  5 V header pads are isolated, unused terminals.
+  There is no shift-register programming sequence. Drive every used
+  select high before a transaction, pull only the desired select low,
+  perform the transfer, then return it high. A and B on FLASH3 are
+  active-low selects, not shift data/clock; keep hardware CS high when
+  transferring to an A/B-selected flash so slot 0 stays deselected.
+  The flash8_control.py shift-register helper is for FLASH8 only.
+
+Check new variants: python -m tools.check_flash_variants
+These checks verify pin assignments, population, copper continuity,
+net isolation and nominal 0.100 mm clearance (0.0005 mm export tolerance).
+They are not a completed manufacturing preflight or proof of 20 MHz operation.
+Flash ICs and header part numbers remain user-selected; their footprints
+appear unpopulated in the HTML previews until supplier models are selected.

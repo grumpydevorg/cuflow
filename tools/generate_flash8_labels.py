@@ -18,7 +18,8 @@ def main():
     assert font.getname() == ("IBM Plex Sans", "SemiBold"), font.getname()
     destination = Path(__file__).resolve().parents[1] / "assets" / "flash8-labels"
     destination.mkdir(parents=True, exist_ok=True)
-    for text in [*(str(digit) for digit in range(8)), "FLASH8"]:
+    for text in [*(str(digit) for digit in range(8)), "CS", "A", "B",
+                 "FLASH1", "FLASH3", "FLASH8"]:
         left, top, right, bottom = font.getbbox(text)
         im = Image.new("L", (right - left, bottom - top))
         ImageDraw.Draw(im).text((-left, -top), text, font=font, fill=255)
