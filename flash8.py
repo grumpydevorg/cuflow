@@ -25,6 +25,7 @@ from flash8_control import FLASH_OUTPUT_BITS
 
 
 BOARD_SIZE = (49, 49)
+FLASH1_CENTER = (26, 25.125)
 CORNER_RADIUS = 2
 
 # All dimensions are in mm. Vias must not occupy adjacent hex cells.
@@ -216,7 +217,12 @@ def connect_planes(brd):
                 continue
 
             trace = pad.copy().setname(name)
-            if parts[pad.part].family == "U":
+            if (brd.fixture_count == 1 and isinstance(parts[pad.part], Flash)
+                    and name == "GND"):
+                # Keep the ground via inside the footprint, clear of the
+                # IO2 southwest escape from the pad immediately above it.
+                trace.right(90 - trace.dir).forward(2.6)
+            elif parts[pad.part].family == "U":
                 trace.dir = 270 if pad.xy[0] < parts[pad.part].center.xy[0] else 90
                 trace.forward(1.5 if isinstance(parts[pad.part], ShiftRegister) else 1.6)
             else:
@@ -370,6 +376,69 @@ def route_from_header(brd, header_pad, *terminals):
         brd.keepouts = keepouts
 
 
+def flash1_diagonal_fan(brd, header, flash):
+    """Six straight E/GBL and SW/GTL rays meeting at hex-center vias."""
+    names = ("SCK", "MOSI", "MISO", "IO2", "IO3", "CS")
+    choices = {}
+    interior = brd.route_outline.buffer(-0.4)
+    for name in names:
+        source, target = header.s(name), flash.s(name)
+        net = target.net_name
+        obstacles = {
+            layer: so.unary_union([g for tag, g in brd.layers[layer].polys
+                                   if tag != net])
+            for layer in ("GTL", "GBL")}
+        candidates = []
+        for hq, hr in sorted(brd.pad_hex_cells(source)):
+            for fq, fr in sorted(brd.pad_hex_cells(target)):
+                # Header E is (+1,0); flash SW is (0,-1).
+                vr = hr
+                if fq <= hq or vr >= fr:
+                    continue
+                h, f, v = hex.Hex(hq, hr), hex.Hex(fq, fr), hex.Hex(fq, vr)
+                via = sg.Point(v.to_plane()).buffer(brd.via / 2)
+                bottom = sg.LineString((h.to_plane(), v.to_plane()))
+                top = sg.LineString((f.to_plane(), v.to_plane()))
+                copper = {"GBL": bottom.buffer(brd.trace / 2).union(via),
+                          "GTL": top.buffer(brd.trace / 2).union(via)}
+                if any(not interior.covers(g) or g.distance(obstacles[layer])
+                       < brd.space - 1e-9 for layer, g in copper.items()):
+                    continue
+                candidates.append((bottom.length + top.length, h, f, v, copper))
+        assert candidates, f"No clear diagonal intersection for {name}"
+        choices[name] = sorted(candidates, key=lambda c: c[0])
+
+    def select(remaining, chosen):
+        if not remaining:
+            return chosen
+        name = remaining[0]
+        for candidate in choices[name]:
+            if any(candidate[3].distance(other[3]) <= 1 or any(
+                    candidate[4][layer].distance(other[4][layer])
+                    < brd.space - 1e-9 for layer in ("GTL", "GBL"))
+                   for other in chosen.values()):
+                continue
+            result = select(remaining[1:], {**chosen, name: candidate})
+            if result is not None:
+                return result
+        return None
+
+    chosen = select(sorted(names, key=lambda n: len(choices[n])), {})
+    assert chosen is not None, "No mutually clear six-signal diagonal fan"
+    brd.diagonal_fan = {}
+    for name in names:
+        _, h, f, v, copper = chosen[name]
+        net = flash.s(name).net_name
+        for layer, geometry in copper.items():
+            brd.layers[layer].add(geometry, net)
+        via = sg.Point(v.to_plane()).buffer(brd.via / 2)
+        for layer in ("GL2", "GL3"):
+            brd.layers[layer].add(via, net)
+        brd.drill(v.to_plane(), brd.via_hole)
+        brd.diagonal_fan[name] = {
+            "header": h.to_plane(), "flash": f.to_plane(), "via": v.to_plane()}
+
+
 def header_center_y(pin_count, edge):
     half_span = (pin_count - 1) * HEADER_PITCH / 2
     if edge == "north":
@@ -431,6 +500,7 @@ def make_board(count=8):
     brd.outline(corner_radius=CORNER_RADIUS)
     brd.add_hex_grid()
     brd.fixture_nets = defaultdict(list)
+    brd.fixture_count = count
     local_connections = []
     flashes = []
 
@@ -507,7 +577,7 @@ def make_board(count=8):
         brd.DC(label_xy).ctext(resistor.id, scale=0.6)
 
     for i in range(count):
-        x, y = (26 + 15 * (i // 4), 18 if count == 1 else 7 + 11 * (i % 4))
+        x, y = FLASH1_CENTER if count == 1 else (26 + 15 * (i // 4), 7 + 11 * (i % 4))
         flash = Flash(brd.DC((x, y)))
         flashes.append(flash)
         for pad in flash.pads:
@@ -557,7 +627,9 @@ def make_board(count=8):
     # host controls and shared-bus joins afterward using pad-area endpoints.
     tag_copper(brd)
     connect_planes(brd)
-    flash_bus_trunks(brd, flashes, trunks=count != 1)
+    brd.bus_taps = []
+    if count != 1:
+        flash_bus_trunks(brd, flashes)
     direct_cs_vias = []
     if count == 3:
         # Separate bottom-layer selects west of the shared-signal trunks.
@@ -581,6 +653,9 @@ def make_board(count=8):
     brd.hex_clearance = TRACE_SPACE
     brd.hex_edge_clearance = 0.4
     brd.hex_setup()
+    if count == 1:
+        flash1_diagonal_fan(brd, spi_header, flashes[0])
+        brd.hex_setup()
     for pads in local_connections:
         brd.hex_route_net(
             [brd.pad_endpoint(pad) for pad in pads], width=TRACE_WIDTH)
@@ -607,16 +682,9 @@ def make_board(count=8):
                 target = b_bottom if i == 2 else direct_cs_vias[i].copy().setlayer("GBL")
                 route_from_header(brd, header_pad.copy().setlayer("GBL"),
                                   target)
-            else:
-                route_from_header(brd, header_pad, flash.s("CS"))
         if count == 1:
-            # One point-to-point bottom route per signal; no bus trunks.
-            for pad, via in brd.bus_taps:
-                name = pad.name
-                route_from_header(brd, spi_header.s(name).copy().setlayer("GBL"),
-                                  via.copy().setlayer("GBL"))
-                if name in pulls:
-                    route_from_header(brd, spi_header.s(name), pulls[name].pads[1])
+            for name, resistor in pulls.items():
+                route_from_header(brd, spi_header.s(name), resistor.pads[1])
     brd.wire_routes()
     brd.fill()
     # Break body outlines at exposed pads, leaving a printable silk clearance.

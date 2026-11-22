@@ -205,9 +205,17 @@ Plex Sans numerals, rounded group frames and Excamera logo are shared.
 The new variants have no shift register or shift-control resistors/capacitor.
 
 FLASH1
-  U1 is the flash at (26, 18) mm, with no slot numeral. J2 CS selects it.
-  A and B are unused. The five SPI/QSPI signals use point-to-point bottom
-  hex routes and short top branches; no shared trunks are present.
+  U1 is the flash at (26, 25.125) mm, with no slot numeral. J2 CS selects it.
+  The entire flash group is moved north to keep the diagonal intersections
+  within the board. A and B are unused.
+  All six signals (SCK, MOSI, MISO, IO2, IO3 and CS) leave J2 east
+  on GBL and leave the flash pads southwest on GTL. One 0.200/0.450 mm
+  drill/pad via joins each matching pair at its hex-grid intersection.
+  Large pad-area endpoints select the straight escape positions; the six
+  main signal routes contain no bends or intermediate vias. Nonmatching
+  crossings stay on separate layers. There are no shared trunks.
+  The flash ground via is inward of the GND land, under the package body,
+  to keep the IO2 southwest escape clear; it is outside the exposed pad.
 
 FLASH3
   U1/U2/U3 are flashes, labels CS/A/B, bottom to top at (26, 7), (26, 18),
