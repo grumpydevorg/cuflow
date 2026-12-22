@@ -3,7 +3,7 @@ from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point, box
 
 from spiflashclip import make_board
 from tools.pcb_topology import (
@@ -19,11 +19,22 @@ class SPIFlashClipTests(unittest.TestCase):
             board.save(str(base))
             copper = {layer: parse_cuflow_gerber(base.with_suffix("." + layer))
                       for layer in ("GTL", "GBL")}
+            silk = parse_cuflow_gerber(base.with_suffix(".GTO"))
             topology = build_topology(copper, parse_excellon(base.with_suffix(".TXT")))
 
-        self.assertEqual(len(topology.drill_hits), 28)
-        self.assertEqual({hit.diameter for hit in topology.drill_hits}, {0.8})
-        self.assertFalse(topology.unmapped_drill_indices)
+        self.assertCountEqual([hit.diameter for hit in topology.drill_hits],
+                              [0.8] * 28 + [2.5] * 2)
+        fixture = [topology.drill_hits[i] for i in topology.unmapped_drill_indices]
+        self.assertCountEqual([hit.xy for hit in fixture], [(2.5, 24.25), (21.5, 24.25)])
+        for hit in fixture:
+            self.assertEqual(hit.diameter, 2.5)
+            for layer in (*copper.values(), silk):
+                self.assertGreaterEqual(layer.distance(Point(hit.xy)) - hit.diameter / 2,
+                                        0.4)
+        logo = silk.intersection(box(0, 22.5, 24, 26))
+        self.assertFalse(logo.is_empty)
+        self.assertAlmostEqual(logo.envelope.centroid.x, 12, places=2)
+        self.assertAlmostEqual(logo.envelope.centroid.y, 24.25, places=2)
         self.assertFalse(net_clearance_violations(topology, board.space))
         # Both 5 V traces must cross the board even though they share a net.
         source, output = board.parts["J"][0], board.parts["J"][-1]

@@ -1,8 +1,13 @@
 """Two-layer flash clip adapter for the original SPIDriver."""
 
+from pathlib import Path
+
+import shapely.affinity as sa
+
 import cuflow as cu
 import dip
 import htmlout
+import svg_loader
 from dualflash import FLASH_PIN_NAMES, FlashHeader
 from hexboard import HexBoard
 from spidriver_headers import SPIDriverHeaderPair
@@ -12,6 +17,9 @@ BOARD_SIZE = (24.0, 48.5)
 CORNER_RADIUS = 2.0
 FLASH_X = BOARD_SIZE[0] - 6.4
 POUR_INSET = 0.30
+FIXTURE_PITCH = 19.0
+FIXTURE_DIAMETER = 2.5
+LOGO_WIDTH = 15.6
 SPI_SIGNALS = ("CS", "MISO", "MOSI", "SCK")
 AUX_SIGNALS = ("A", "B")
 
@@ -20,6 +28,22 @@ class ClipHeader(FlashHeader):
     def text(self, dc, s):
         # The inherited HDR8 pin-1 legend is only 0.81 mm high at scale 1.
         dc.copy().ctext(s, scale=1.45)
+
+
+def add_fixture_holes_and_logo(board):
+    cx, cy = (d / 2 for d in board.size)
+    for x in (cx - FIXTURE_PITCH / 2, cx + FIXTURE_PITCH / 2):
+        board.hole((x, cy), FIXTURE_DIAMETER)
+
+    logo = svg_loader.load(
+        Path(__file__).with_name("assets") / "spidriver-logo.svg", tolerance=0.04)
+    x0, y0, x1, y1 = logo.bounds
+    scale = LOGO_WIDTH / (x1 - x0)
+    # SVG y increases downwards. Centre the ink between the fixture pins.
+    board.layers["GTO"].add(sa.affine_transform(logo, (
+        scale, 0, 0, -scale,
+        cx - scale * (x0 + x1) / 2, cy + scale * (y0 + y1) / 2,
+    )))
 
 
 def route_flash(board, headers, flash):
@@ -109,6 +133,7 @@ def make_board():
         del board.layers[layer]
         del board.layer_extensions[layer]
     board.outline(corner_radius=CORNER_RADIUS)
+    add_fixture_holes_and_logo(board)
 
     # Align the two boards' bottom edges with the sockets facing left.
     headers = SPIDriverHeaderPair(board)
