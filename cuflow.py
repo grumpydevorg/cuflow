@@ -938,11 +938,12 @@ class Board:
         self.layers['GL2'].fill(g, 'GL2', self.via_space)
         self.layers['GL3'].fill(g, 'GL3', self.via_space)
 
-    def fill_any(self, layer, include):
+    def fill_any(self, layer, include, *, edge_clearance=0.2, keep_largest=False):
+        """Pour copper, optionally keeping only the largest continuous region."""
         if isinstance(include, str):
             include = [include]
         ko = so.unary_union(self.keepouts)
-        g = self.body().buffer(-0.2).difference(ko)
+        g = self.body().buffer(-edge_clearance).difference(ko)
         la = self.layers[layer]
 
         d = max(self.space, self.via_space)
@@ -951,9 +952,10 @@ class Board:
         # 1 um. Grow the radius so the stored pour still clears by d.
         r = (d + 0.001) / math.cos(math.pi / 64)
         notouch = so.unary_union([o for (nm, o) in la.polys if nm not in include])
-        self.layers[layer].add(
-            g.difference(notouch.buffer(r)), include
-        )
+        pour = g.difference(notouch.buffer(r))
+        if keep_largest and isinstance(pour, sg.MultiPolygon) and not pour.is_empty:
+            pour = max(pour.geoms, key=lambda region: region.area)
+        la.add(pour, include)
 
     def addnet(self, a, b):
         self.nets.append(((a.part, a.name), (b.part, b.name)))
